@@ -12,7 +12,8 @@
 // Em ambos os casos o pagamento é conferido na API do PicPay antes de avisar o n8n.
 
 const UA = process.env.PICPAY_USER_AGENT || 'PromoVox-Pix/1.0 (+https://promovox.com.br)';
-let BASE = (process.env.PICPAY_BASE_URL || 'https://ecommerce-api.svc.picpay.com').replace(/\/+$/, '');
+// produção: api.picpay.com (o endereço ecommerce-api.svc.picpay.com da documentação é barrado pelo firewall para servidores)
+let BASE = (process.env.PICPAY_BASE_URL || 'https://api.picpay.com').replace(/\/+$/, '');
 const N8N = process.env.N8N_PAGAMENTO_URL || 'https://propagandawatts.app.n8n.cloud/webhook/pagamento-pix';
 
 const ativo = () => String(process.env.PIX_PROVEDOR || '').trim().toLowerCase() === 'picpay';
@@ -176,7 +177,10 @@ module.exports = function picpay(app) {
     try {
       const c = await criarPix('1.00');
       pendentes.delete(c.txid); // é só teste: não fica esperando pagamento
-      res.json({ cobranca_picpay: 'funcionou', copia_e_cola_ok: /^000201/.test(c.pixCopiaECola) && /br\.gov\.bcb\.pix/i.test(c.pixCopiaECola), codigo: c.txid });
+      const g = await fetch(BASE + '/v1/paymentlink/' + encodeURIComponent(c.txid) + '/transactions', { headers: { 'Authorization': 'Bearer ' + await token(), 'Accept': 'application/json', 'User-Agent': UA } });
+      const gt = await g.text();
+      res.json({ cobranca_picpay: 'funcionou', copia_e_cola_ok: /^000201/.test(c.pixCopiaECola) && /br\.gov\.bcb\.pix/i.test(c.pixCopiaECola), codigo: c.txid,
+        consulta_pagamento: 'HTTP ' + g.status + (/Attention Required/.test(gt) ? ' BLOQUEIO' : ' ' + gt.replace(/\s+/g, ' ').slice(0, 120)) });
     } catch (e) {
       // diagnóstico: uma consulta simples (GET) ao mesmo serviço também é barrada?
       let consulta = '';
