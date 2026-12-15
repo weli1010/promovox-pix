@@ -165,7 +165,13 @@ module.exports = function picpay(app) {
         const t = await g.text();
         consulta = 'GET HTTP ' + g.status + ((t.match(/<title>([^<]*)<\/title>/i) || [])[1] ? ' PAGINA ' + t.match(/<title>([^<]*)<\/title>/i)[1] : ' ' + t.replace(/\s+/g, ' ').slice(0, 120));
       } catch (e2) { consulta = 'GET erro ' + e2.message; }
-      res.json({ cobranca_picpay: 'falhou', detalhe: String(e.message).slice(0, 300), consulta });
+      let sem_auth = '';
+      try {
+        const g2 = await fetch(BASE + '/v1/paymentlink/teste-promovox/transactions', { headers: { 'Accept': 'application/json', 'User-Agent': UA } });
+        const t2 = await g2.text();
+        sem_auth = 'GET sem autorização HTTP ' + g2.status + (/Attention Required/.test(t2) ? ' BLOQUEIO' : ' resposta-do-picpay');
+      } catch (e3) { sem_auth = 'erro ' + e3.message; }
+      res.json({ cobranca_picpay: 'falhou', detalhe: String(e.message).slice(0, 300), consulta, sem_auth });
     }
   });
 
