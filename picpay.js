@@ -91,6 +91,14 @@ module.exports = function picpay(app) {
   // usado pelo /criar-pix do index.js
   app.locals.picpay = { ativo, temCredenciais, criarPix };
 
+  // teste das credenciais: só tenta pegar o token e diz se funcionou (nunca mostra chave nenhuma)
+  app.get('/picpay/teste', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!temCredenciais()) return res.json({ credenciais: false, ligado: ativo() });
+    try { tokenCache = { valor: '', ate: 0 }; await token(); res.json({ credenciais: true, login_picpay: 'funcionou', ligado: ativo() }); }
+    catch (e) { res.json({ credenciais: true, login_picpay: 'falhou', detalhe: String(e.message).slice(0, 200), ligado: ativo() }); }
+  });
+
   app.post('/picpay/notificacao', async (req, res) => {
     try {
       const b = req.body || {};
