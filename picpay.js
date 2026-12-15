@@ -6,9 +6,10 @@
 //   PICPAY_CLIENT_ID, PICPAY_CLIENT_SECRET   credenciais da integração "Link de Pagamento - API" (Painel Lojista)
 //   N8N_PAGAMENTO_URL (opcional)             onde o aviso de pago é repassado (padrão: webhook pagamento-pix do n8n)
 //
-// Aviso de pagamento: no Painel Lojista > Configurações > Meu checkout > "URL de notificação"
+// Aviso de pagamento: o servidor pergunta ao PicPay a cada 15 s (PICPAY_INTERVALO_MS) se as cobranças em aberto
+// foram pagas. Se um dia a "URL de notificação" for configurada no PicPay, use
 //   https://promovox-pix.onrender.com/picpay/notificacao
-// O aviso só é repassado ao n8n depois de conferir na API do PicPay que a cobrança tem transação PAGA.
+// Em ambos os casos o pagamento é conferido na API do PicPay antes de avisar o n8n.
 
 const BASE = (process.env.PICPAY_BASE_URL || 'https://ecommerce-api.svc.picpay.com').replace(/\/+$/, '');
 const N8N = process.env.N8N_PAGAMENTO_URL || 'https://propagandawatts.app.n8n.cloud/webhook/pagamento-pix';
@@ -16,6 +17,7 @@ const N8N = process.env.N8N_PAGAMENTO_URL || 'https://propagandawatts.app.n8n.cl
 const ativo = () => String(process.env.PIX_PROVEDOR || '').trim().toLowerCase() === 'picpay';
 const temCredenciais = () => !!(process.env.PICPAY_CLIENT_ID && process.env.PICPAY_CLIENT_SECRET);
 
+const pendentes = new Map(); // txid -> { ids, criado }
 let tokenCache = { valor: '', ate: 0 };
 async function token() {
   if (tokenCache.valor && Date.now() < tokenCache.ate) return tokenCache.valor;
@@ -69,6 +71,7 @@ async function criarPix(valor) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok || !j.brcode) throw new Error('PicPay criar HTTP ' + r.status + ' ' + resumoErro(j));
   const id = codigoDoLink(j.link) || j.paymentLinkId || j.txid || pedido;
+  pendentes.set(id, { ids: [id, j.paymentLinkId, j.uuid].filter(Boolean), criado: Date.now() });
   return { txid: id, pixCopiaECola: j.brcode, linkPagamento: j.link || '', imagemQrcode: '', status: j.status || 'active' };
 }
 
@@ -85,7 +88,41 @@ async function pagoNaApi(ids) {
   return null;
 }
 
-const jaRepassados = new Set(); // evita produzir duas vezes se o PicPay repetir o mesmo aviso
+const jaRepassados = new Set(); // txids já avisados ao n8n (evita produzir duas vezes)
+
+// O portal PicPay Empresas desta conta não tem a tela "URL de notificação"; então o próprio servidor
+// pergunta ao PicPay, a cada 15 s, se as cobranças em aberto foram pagas (e o aviso por webhook, se um dia
+// for configurado, também funciona — os dois passam pelo mesmo "repassar", sem duplicar).
+async function repassar(txid, centavos, transId) {
+  if (!txid || jaRepassados.has(txid)) return true;
+  const valor = (Number(centavos || 0) / 100).toFixed(2);
+  const r = await fetch(N8N, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pix: [{ txid, valor, endToEndId: 'PICPAY-' + (transId || ''), horario: new Date().toISOString(), infoPagador: 'picpay' }] })
+  });
+  console.log('PicPay pago -> n8n', txid, valor, 'HTTP', r.status);
+  if (!r.ok) return false;
+  jaRepassados.add(txid); if (jaRepassados.size > 5000) jaRepassados.clear();
+  pendentes.delete(txid);
+  return true;
+}
+
+const VALIDADE_MS = 26 * 3600e3;
+let verificando = false;
+async function verificarPendentes() {
+  if (verificando || !ativo() || !temCredenciais() || !pendentes.size) return;
+  verificando = true;
+  try {
+    for (const [txid, p] of [...pendentes]) {
+      if (Date.now() - p.criado > VALIDADE_MS) { pendentes.delete(txid); continue; }
+      try {
+        const pago = await pagoNaApi(p.ids);
+        if (pago) await repassar(txid, pago.amount, pago.transactionId);
+      } catch (e) { console.error('PicPay verificação', txid, e.message); }
+    }
+  } finally { verificando = false; }
+}
+setInterval(verificarPendentes, Number(process.env.PICPAY_INTERVALO_MS || 15000)).unref();
 
 module.exports = function picpay(app) {
   // usado pelo /criar-pix do index.js
@@ -95,7 +132,7 @@ module.exports = function picpay(app) {
   app.get('/picpay/teste', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!temCredenciais()) return res.json({ credenciais: false, ligado: ativo() });
-    try { tokenCache = { valor: '', ate: 0 }; await token(); res.json({ credenciais: true, login_picpay: 'funcionou', ligado: ativo() }); }
+    try { tokenCache = { valor: '', ate: 0 }; await token(); res.json({ credenciais: true, login_picpay: 'funcionou', ligado: ativo(), cobrancas_em_aberto: pendentes.size }); }
     catch (e) { res.json({ credenciais: true, login_picpay: 'falhou', detalhe: String(e.message).slice(0, 200), ligado: ativo() }); }
   });
 
@@ -108,23 +145,15 @@ module.exports = function picpay(app) {
       if (String(b.type || '').toUpperCase() !== 'PAYMENT' || String(tr.status || '').toUpperCase() !== 'PAYED') {
         return res.status(200).json({ ok: true, ignorado: true });
       }
-      const chave = String(tr.id || ch.paymentLinkId || '');
-      if (chave && jaRepassados.has(chave)) return res.status(200).json({ ok: true, repetido: true });
       const codigo = codigoDoLink(ch.checkoutLink);
+      const txid = codigo || ch.paymentLinkId;
+      if (txid && jaRepassados.has(txid)) return res.status(200).json({ ok: true, repetido: true });
       const confirmada = await pagoNaApi([ch.paymentLinkId, codigo]);
       if (!confirmada) {
         console.error('PicPay: aviso de pagamento NÃO confirmado na API', ch.paymentLinkId || '-', codigo || '-');
         return res.status(409).json({ ok: false, erro: 'pagamento não confirmado' }); // PicPay tenta de novo
       }
-      const valor = (Number(confirmada.amount || tr.amount || ch.amount || 0) / 100).toFixed(2);
-      const txid = codigo || ch.paymentLinkId;
-      const r = await fetch(N8N, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pix: [{ txid, valor, endToEndId: 'PICPAY-' + (tr.id || confirmada.transactionId || ''), horario: new Date().toISOString(), infoPagador: 'picpay' }] })
-      });
-      console.log('PicPay pago -> n8n', txid, valor, 'HTTP', r.status);
-      if (!r.ok) return res.status(502).json({ ok: false });
-      if (chave) { jaRepassados.add(chave); if (jaRepassados.size > 5000) jaRepassados.clear(); }
+      if (!(await repassar(txid, confirmada.amount || tr.amount || ch.amount, tr.id || confirmada.transactionId))) return res.status(502).json({ ok: false });
       res.status(200).json({ ok: true });
     } catch (e) {
       console.error('PicPay notificação erro:', e.message);
