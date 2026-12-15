@@ -58,12 +58,12 @@ async function criarPix(valor) {
       name: 'PromoVox - Locucao',
       description: 'PromoVox - Propaganda',
       order_number: pedido,
-      redirect_url: process.env.PAGE_URL_PUBLICA || 'https://promovox.promovox.workers.dev/criar',
       payment: { methods: ['BRCODE'], brcode_arrangements: ['PIX'] },
       amounts: { product: centavos }
     },
     options: { allow_create_pix_key: true, expired_at: amanhaCuiaba() }
   };
+  if (process.env.PICPAY_REDIRECT_URL) corpo.charge.redirect_url = process.env.PICPAY_REDIRECT_URL;
   // tenta com "pode criar chave Pix" e, se o PicPay recusar (403), tenta de novo sem essa opção
   let r, j, bruto = '';
   for (const criarChave of [true, false]) {
