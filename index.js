@@ -27,6 +27,12 @@ const options = {
 app.post('/criar-pix', async (req, res) => {
   try {
     const { valor, chavePix } = req.body;
+    // PIX_PROVEDOR=picpay no Render: cobra pela conta PicPay (Kiwi Fresh). Sem a variável, segue na Efí.
+    const pp = app.locals.picpay;
+    if (pp && pp.ativo()) {
+      if (!pp.temCredenciais()) return res.status(500).json({ error: 'PicPay ligado mas faltam PICPAY_CLIENT_ID/PICPAY_CLIENT_SECRET' });
+      return res.json(await pp.criarPix(valor));
+    }
     const efipay = new EfiPay(options);
     const body = {
       calendario: { expiracao: 900 },
@@ -81,7 +87,12 @@ app.get('/webhook-pix', (req, res) => {
   res.status(200).json({ ok: true });
 });
 
-app.get('/health', (req, res) => res.json({ status: FALTANDO.length ? 'faltando-configuracao' : 'ok', faltando: FALTANDO }));
+// PicPay (Kiwi Fresh): modo opcional de cobrança + aviso de pagamento
+require('./picpay')(app);
+
+app.get('/health', (req, res) => res.json({ status: FALTANDO.length ? 'faltando-configuracao' : 'ok', faltando: FALTANDO,
+  provedor: (app.locals.picpay && app.locals.picpay.ativo()) ? 'picpay' : 'efi',
+  picpay_credenciais: !!(app.locals.picpay && app.locals.picpay.temCredenciais()) }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Promovox PIX rodando na porta ${PORT}`));

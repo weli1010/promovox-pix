@@ -1,0 +1,126 @@
+// PicPay (conta Kiwi Fresh) — cobrança Pix pela "API de Link de Pagamento", mas mostrando ao cliente
+// só o Pix Copia e Cola (campo brcode), igual à Efí. O cliente não vê link nem página do PicPay.
+//
+// Liga com a variável PIX_PROVEDOR=picpay no Render (sem ela, tudo continua na Efí).
+// Variáveis (Render > Environment):
+//   PICPAY_CLIENT_ID, PICPAY_CLIENT_SECRET   credenciais da integração "Link de Pagamento - API" (Painel Lojista)
+//   N8N_PAGAMENTO_URL (opcional)             onde o aviso de pago é repassado (padrão: webhook pagamento-pix do n8n)
+//
+// Aviso de pagamento: no Painel Lojista > Configurações > Meu checkout > "URL de notificação"
+//   https://promovox-pix.onrender.com/picpay/notificacao
+// O aviso só é repassado ao n8n depois de conferir na API do PicPay que a cobrança tem transação PAGA.
+
+const BASE = (process.env.PICPAY_BASE_URL || 'https://ecommerce-api.svc.picpay.com').replace(/\/+$/, '');
+const N8N = process.env.N8N_PAGAMENTO_URL || 'https://propagandawatts.app.n8n.cloud/webhook/pagamento-pix';
+
+const ativo = () => String(process.env.PIX_PROVEDOR || '').trim().toLowerCase() === 'picpay';
+const temCredenciais = () => !!(process.env.PICPAY_CLIENT_ID && process.env.PICPAY_CLIENT_SECRET);
+
+let tokenCache = { valor: '', ate: 0 };
+async function token() {
+  if (tokenCache.valor && Date.now() < tokenCache.ate) return tokenCache.valor;
+  const r = await fetch(BASE + '/oauth2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify({ grant_type: 'client_credentials', client_id: process.env.PICPAY_CLIENT_ID, client_secret: process.env.PICPAY_CLIENT_SECRET })
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) throw new Error('PicPay token HTTP ' + r.status + ' ' + resumoErro(j));
+  const seg = Number(j.expires_in || 300);
+  tokenCache = { valor: j.access_token, ate: Date.now() + Math.max(30, seg - 30) * 1000 };
+  return tokenCache.valor;
+}
+function resumoErro(j) {
+  if (!j || typeof j !== 'object') return '';
+  const partes = [j.message, j.error, j.error_description, j.businessCode];
+  if (Array.isArray(j.errors)) partes.push(j.errors.map(e => (e.field ? e.field + ': ' : '') + (e.message || '')).join('; '));
+  return partes.filter(Boolean).join(' | ').slice(0, 300);
+}
+
+// código do link (ex.: link.picpay.com/p/1688060808649dc38881cdc -> 1688060808649dc38881cdc)
+const codigoDoLink = u => { const m = String(u || '').match(/\/p\/([A-Za-z0-9_-]+)/); return m ? m[1] : ''; };
+
+function amanhaCuiaba() {
+  const d = new Date(Date.now() - 4 * 3600e3 + 24 * 3600e3); // Cuiabá = UTC-4
+  return d.toISOString().slice(0, 10);
+}
+
+// mesma resposta que a Efí devolve hoje: { txid, pixCopiaECola, linkPagamento, imagemQrcode, status }
+async function criarPix(valor) {
+  const centavos = Math.round(parseFloat(String(valor).replace(',', '.')) * 100);
+  if (!(centavos >= 1)) throw new Error('valor inválido: ' + valor);
+  const pedido = 'PV' + Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2, 6).toUpperCase();
+  const corpo = {
+    charge: {
+      name: 'PromoVox - Locucao',
+      description: 'PromoVox - Propaganda',
+      order_number: pedido,
+      redirect_url: process.env.PAGE_URL_PUBLICA || 'https://promovox.promovox.workers.dev/criar',
+      payment: { methods: ['BRCODE'], brcode_arrangements: ['PIX'] },
+      amounts: { product: centavos }
+    },
+    options: { allow_create_pix_key: true, expired_at: amanhaCuiaba() }
+  };
+  const r = await fetch(BASE + '/v1/paymentlink/create', {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + await token(), 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify(corpo)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.brcode) throw new Error('PicPay criar HTTP ' + r.status + ' ' + resumoErro(j));
+  const id = codigoDoLink(j.link) || j.paymentLinkId || j.txid || pedido;
+  return { txid: id, pixCopiaECola: j.brcode, linkPagamento: j.link || '', imagemQrcode: '', status: j.status || 'active' };
+}
+
+// confere na API se a cobrança tem transação paga (tenta os identificadores que o aviso trouxer)
+async function pagoNaApi(ids) {
+  const tk = await token();
+  for (const id of ids.filter(Boolean)) {
+    const r = await fetch(BASE + '/v1/paymentlink/' + encodeURIComponent(id) + '/transactions', { headers: { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/json' } });
+    if (!r.ok) continue;
+    const j = await r.json().catch(() => ({}));
+    const pagas = (j.transactions || []).filter(t => String(t.status).toUpperCase() === 'PAYED');
+    if (pagas.length) return pagas[0];
+  }
+  return null;
+}
+
+const jaRepassados = new Set(); // evita produzir duas vezes se o PicPay repetir o mesmo aviso
+
+module.exports = function picpay(app) {
+  // usado pelo /criar-pix do index.js
+  app.locals.picpay = { ativo, temCredenciais, criarPix };
+
+  app.post('/picpay/notificacao', async (req, res) => {
+    try {
+      const b = req.body || {};
+      const d = b.data || {};
+      const tr = d.transaction || {};
+      const ch = d.charge || {};
+      if (String(b.type || '').toUpperCase() !== 'PAYMENT' || String(tr.status || '').toUpperCase() !== 'PAYED') {
+        return res.status(200).json({ ok: true, ignorado: true });
+      }
+      const chave = String(tr.id || ch.paymentLinkId || '');
+      if (chave && jaRepassados.has(chave)) return res.status(200).json({ ok: true, repetido: true });
+      const codigo = codigoDoLink(ch.checkoutLink);
+      const confirmada = await pagoNaApi([ch.paymentLinkId, codigo]);
+      if (!confirmada) {
+        console.error('PicPay: aviso de pagamento NÃO confirmado na API', ch.paymentLinkId || '-', codigo || '-');
+        return res.status(409).json({ ok: false, erro: 'pagamento não confirmado' }); // PicPay tenta de novo
+      }
+      const valor = (Number(confirmada.amount || tr.amount || ch.amount || 0) / 100).toFixed(2);
+      const txid = codigo || ch.paymentLinkId;
+      const r = await fetch(N8N, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pix: [{ txid, valor, endToEndId: 'PICPAY-' + (tr.id || confirmada.transactionId || ''), horario: new Date().toISOString(), infoPagador: 'picpay' }] })
+      });
+      console.log('PicPay pago -> n8n', txid, valor, 'HTTP', r.status);
+      if (!r.ok) return res.status(502).json({ ok: false });
+      if (chave) { jaRepassados.add(chave); if (jaRepassados.size > 5000) jaRepassados.clear(); }
+      res.status(200).json({ ok: true });
+    } catch (e) {
+      console.error('PicPay notificação erro:', e.message);
+      res.status(500).json({ ok: false });
+    }
+  });
+};
