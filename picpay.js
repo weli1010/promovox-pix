@@ -12,7 +12,7 @@
 // Em ambos os casos o pagamento é conferido na API do PicPay antes de avisar o n8n.
 
 const UA = process.env.PICPAY_USER_AGENT || 'PromoVox-Pix/1.0 (+https://promovox.com.br)';
-const BASE = (process.env.PICPAY_BASE_URL || 'https://ecommerce-api.svc.picpay.com').replace(/\/+$/, '');
+let BASE = (process.env.PICPAY_BASE_URL || 'https://ecommerce-api.svc.picpay.com').replace(/\/+$/, '');
 const N8N = process.env.N8N_PAGAMENTO_URL || 'https://propagandawatts.app.n8n.cloud/webhook/pagamento-pix';
 
 const ativo = () => String(process.env.PIX_PROVEDOR || '').trim().toLowerCase() === 'picpay';
@@ -147,6 +147,26 @@ module.exports = function picpay(app) {
     if (!temCredenciais()) return res.json({ credenciais: false, ligado: ativo() });
     try { tokenCache = { valor: '', ate: 0 }; await token(); res.json({ credenciais: true, login_picpay: 'funcionou', ligado: ativo(), cobrancas_em_aberto: pendentes.size }); }
     catch (e) { res.json({ credenciais: true, login_picpay: 'falhou', detalhe: String(e.message).slice(0, 200), ligado: ativo() }); }
+  });
+
+  // testa endereços alternativos do PicPay (só domínios picpay.com), sem ligar para os clientes
+  app.get('/picpay/teste-enderecos', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (ativo()) return res.json({ erro: 'PicPay está ligado; teste só com ele desligado' });
+    const original = BASE, out = {};
+    const candidatos = ['https://ecommerce-api.svc.picpay.com', 'https://api.picpay.com', 'https://api.picpay.com/ecommerce', 'https://ecommerce-api.picpay.com', 'https://api.picpay.com/paymentlink-api'];
+    for (const c of candidatos) {
+      BASE = c; tokenCache = { valor: '', ate: 0 };
+      const r = { token: '', criar: '' };
+      try { await token(); r.token = 'ok'; } catch (e) { r.token = String(e.message).replace(/\s+/g, ' ').slice(0, 90); }
+      if (r.token === 'ok') {
+        try { const c2 = await criarPix('1.00'); pendentes.delete(c2.txid); r.criar = 'FUNCIONOU ' + c2.txid + (/^000201/.test(c2.pixCopiaECola) ? ' (copia e cola ok)' : ''); }
+        catch (e) { r.criar = String(e.message).replace(/\s+/g, ' ').slice(0, 140); }
+      }
+      out[c.replace('https://', '')] = r;
+    }
+    BASE = original; tokenCache = { valor: '', ate: 0 };
+    res.json(out);
   });
 
   // cobrança de teste de R$ 1,00 SEM ligar o PicPay para os clientes (só diz se o PicPay aceitou; não mostra chaves)
