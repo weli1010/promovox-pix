@@ -157,7 +157,16 @@ module.exports = function picpay(app) {
       const c = await criarPix('1.00');
       pendentes.delete(c.txid); // é só teste: não fica esperando pagamento
       res.json({ cobranca_picpay: 'funcionou', copia_e_cola_ok: /^000201/.test(c.pixCopiaECola) && /br\.gov\.bcb\.pix/i.test(c.pixCopiaECola), codigo: c.txid });
-    } catch (e) { res.json({ cobranca_picpay: 'falhou', detalhe: String(e.message).slice(0, 300) }); }
+    } catch (e) {
+      // diagnóstico: uma consulta simples (GET) ao mesmo serviço também é barrada?
+      let consulta = '';
+      try {
+        const g = await fetch(BASE + '/v1/paymentlink/teste-promovox/transactions', { headers: { 'Authorization': 'Bearer ' + await token(), 'Accept': 'application/json', 'User-Agent': UA } });
+        const t = await g.text();
+        consulta = 'GET HTTP ' + g.status + ((t.match(/<title>([^<]*)<\/title>/i) || [])[1] ? ' PAGINA ' + t.match(/<title>([^<]*)<\/title>/i)[1] : ' ' + t.replace(/\s+/g, ' ').slice(0, 120));
+      } catch (e2) { consulta = 'GET erro ' + e2.message; }
+      res.json({ cobranca_picpay: 'falhou', detalhe: String(e.message).slice(0, 300), consulta });
+    }
   });
 
   app.post('/picpay/notificacao', async (req, res) => {
