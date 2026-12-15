@@ -11,6 +11,7 @@
 //   https://promovox-pix.onrender.com/picpay/notificacao
 // Em ambos os casos o pagamento é conferido na API do PicPay antes de avisar o n8n.
 
+const UA = process.env.PICPAY_USER_AGENT || 'PromoVox-Pix/1.0 (+https://promovox.com.br)';
 const BASE = (process.env.PICPAY_BASE_URL || 'https://ecommerce-api.svc.picpay.com').replace(/\/+$/, '');
 const N8N = process.env.N8N_PAGAMENTO_URL || 'https://propagandawatts.app.n8n.cloud/webhook/pagamento-pix';
 
@@ -23,7 +24,7 @@ async function token() {
   if (tokenCache.valor && Date.now() < tokenCache.ate) return tokenCache.valor;
   const r = await fetch(BASE + '/oauth2/token', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA },
     body: JSON.stringify({ grant_type: 'client_credentials', client_id: process.env.PICPAY_CLIENT_ID, client_secret: process.env.PICPAY_CLIENT_SECRET })
   });
   const j = await r.json().catch(() => ({}));
@@ -69,14 +70,19 @@ async function criarPix(valor) {
     corpo.options.allow_create_pix_key = criarChave;
     r = await fetch(BASE + '/v1/paymentlink/create', {
       method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + await token(), 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: { 'Authorization': 'Bearer ' + await token(), 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA },
       body: JSON.stringify(corpo)
     });
     bruto = await r.text().catch(() => '');
     try { j = JSON.parse(bruto); } catch (e) { j = {}; }
     if (r.status !== 403) break;
   }
-  if (!r.ok || !j.brcode) throw new Error('PicPay criar HTTP ' + r.status + ' ' + (resumoErro(j) || bruto.replace(/\s+/g, ' ').slice(0, 200)));
+  if (!r.ok || !j.brcode) {
+    const titulo = (bruto.match(/<title>([^<]*)<\/title>/i) || [])[1];
+    const ray = (bruto.match(/Ray ID:?\s*(?:<[^>]+>)*\s*([0-9a-f]{8,})/i) || [])[1];
+    const quem = r.headers.get('server') || '';
+    throw new Error('PicPay criar HTTP ' + r.status + ' ' + (titulo ? 'PAGINA: ' + titulo.trim() + (ray ? ' | Ray ' + ray : '') + ' | server ' + quem : (resumoErro(j) || bruto.replace(/\s+/g, ' ').slice(0, 200))));
+  }
   const id = codigoDoLink(j.link) || j.paymentLinkId || j.txid || pedido;
   pendentes.set(id, { ids: [id, j.paymentLinkId, j.uuid].filter(Boolean), criado: Date.now() });
   return { txid: id, pixCopiaECola: j.brcode, linkPagamento: j.link || '', imagemQrcode: '', status: j.status || 'active' };
@@ -86,7 +92,7 @@ async function criarPix(valor) {
 async function pagoNaApi(ids) {
   const tk = await token();
   for (const id of ids.filter(Boolean)) {
-    const r = await fetch(BASE + '/v1/paymentlink/' + encodeURIComponent(id) + '/transactions', { headers: { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/json' } });
+    const r = await fetch(BASE + '/v1/paymentlink/' + encodeURIComponent(id) + '/transactions', { headers: { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/json', 'User-Agent': UA } });
     if (!r.ok) continue;
     const j = await r.json().catch(() => ({}));
     const pagas = (j.transactions || []).filter(t => String(t.status).toUpperCase() === 'PAYED');
