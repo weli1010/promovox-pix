@@ -81,7 +81,7 @@ async function criarPix(valor) {
     const titulo = (bruto.match(/<title>([^<]*)<\/title>/i) || [])[1];
     const ray = (bruto.match(/Ray ID:?\s*(?:<[^>]+>)*\s*([0-9a-f]{8,})/i) || [])[1];
     const quem = r.headers.get('server') || '';
-    throw new Error('PicPay criar HTTP ' + r.status + ' ' + (titulo ? 'PAGINA: ' + titulo.trim() + (ray ? ' | Ray ' + ray : '') + ' | server ' + quem : (resumoErro(j) || bruto.replace(/\s+/g, ' ').slice(0, 200))));
+    throw new Error('PicPay criar HTTP ' + r.status + (r.headers.get('x-ponte') ? ' [via ponte]' : ' [direto]') + ' base=' + BASE.replace(/^https?:\/\//, '') + ' ' + (titulo ? 'PAGINA: ' + titulo.trim() + (ray ? ' | Ray ' + ray : '') + ' | server ' + quem : (resumoErro(j) || bruto.replace(/\s+/g, ' ').slice(0, 200))));
   }
   const id = codigoDoLink(j.link) || j.paymentLinkId || j.txid || pedido;
   pendentes.set(id, { ids: [id, j.paymentLinkId, j.uuid].filter(Boolean), criado: Date.now() });
