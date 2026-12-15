@@ -63,13 +63,20 @@ async function criarPix(valor) {
     },
     options: { allow_create_pix_key: true, expired_at: amanhaCuiaba() }
   };
-  const r = await fetch(BASE + '/v1/paymentlink/create', {
-    method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + await token(), 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    body: JSON.stringify(corpo)
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok || !j.brcode) throw new Error('PicPay criar HTTP ' + r.status + ' ' + resumoErro(j));
+  // tenta com "pode criar chave Pix" e, se o PicPay recusar (403), tenta de novo sem essa opção
+  let r, j, bruto = '';
+  for (const criarChave of [true, false]) {
+    corpo.options.allow_create_pix_key = criarChave;
+    r = await fetch(BASE + '/v1/paymentlink/create', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + await token(), 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(corpo)
+    });
+    bruto = await r.text().catch(() => '');
+    try { j = JSON.parse(bruto); } catch (e) { j = {}; }
+    if (r.status !== 403) break;
+  }
+  if (!r.ok || !j.brcode) throw new Error('PicPay criar HTTP ' + r.status + ' ' + (resumoErro(j) || bruto.replace(/\s+/g, ' ').slice(0, 200)));
   const id = codigoDoLink(j.link) || j.paymentLinkId || j.txid || pedido;
   pendentes.set(id, { ids: [id, j.paymentLinkId, j.uuid].filter(Boolean), criado: Date.now() });
   return { txid: id, pixCopiaECola: j.brcode, linkPagamento: j.link || '', imagemQrcode: '', status: j.status || 'active' };
@@ -134,6 +141,17 @@ module.exports = function picpay(app) {
     if (!temCredenciais()) return res.json({ credenciais: false, ligado: ativo() });
     try { tokenCache = { valor: '', ate: 0 }; await token(); res.json({ credenciais: true, login_picpay: 'funcionou', ligado: ativo(), cobrancas_em_aberto: pendentes.size }); }
     catch (e) { res.json({ credenciais: true, login_picpay: 'falhou', detalhe: String(e.message).slice(0, 200), ligado: ativo() }); }
+  });
+
+  // cobrança de teste de R$ 1,00 SEM ligar o PicPay para os clientes (só diz se o PicPay aceitou; não mostra chaves)
+  app.get('/picpay/teste-cobranca', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!temCredenciais()) return res.json({ credenciais: false });
+    try {
+      const c = await criarPix('1.00');
+      pendentes.delete(c.txid); // é só teste: não fica esperando pagamento
+      res.json({ cobranca_picpay: 'funcionou', copia_e_cola_ok: /^000201/.test(c.pixCopiaECola) && /br\.gov\.bcb\.pix/i.test(c.pixCopiaECola), codigo: c.txid });
+    } catch (e) { res.json({ cobranca_picpay: 'falhou', detalhe: String(e.message).slice(0, 300) }); }
   });
 
   app.post('/picpay/notificacao', async (req, res) => {
