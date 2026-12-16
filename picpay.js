@@ -45,7 +45,9 @@ function resumoErro(j) {
 const codigoDoLink = u => { const m = String(u || '').match(/\/p\/([A-Za-z0-9_-]+)/); return m ? m[1] : ''; };
 
 function amanhaCuiaba() {
-  const d = new Date(Date.now() - 4 * 3600e3 + 24 * 3600e3); // Cuiabá = UTC-4
+  // PicPay exige data DEPOIS de "hoje" no relógio dele. A data de Cuiabá quebrava depois das 23h.
+  // Data UTC + 2 dias é sempre depois de hoje.
+  const d = new Date(Date.now() + 2 * 24 * 3600e3);
   return d.toISOString().slice(0, 10);
 }
 
