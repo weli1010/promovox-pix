@@ -90,6 +90,41 @@ app.get('/webhook-pix', (req, res) => {
 // PicPay (Kiwi Fresh): modo opcional de cobrança + aviso de pagamento
 require('./picpay')(app);
 
+// ---------------------------------------------------------------------------------------------
+// VERIFICAR: o fluxo de pagamento do n8n pergunta aqui, ANTES de entregar, se o Pix foi pago de verdade.
+// (Sem isso, qualquer um que descobrisse um txid podia chamar o webhook do n8n e receber o áudio.)
+//   GET /verificar?txid=XXX -> { ok:true, pago:true|false, valor, provedor }   (ok:false = não deu para conferir agora)
+// Códigos do PicPay: 10 dígitos + 13 letras/números (ex.: 17974356986b22b132a0f86). O resto é Efí.
+// Opcional: VERIFICAR_SECRET no Render -> exige o header X-PromoVox-Secret igual.
+const ehPicPay = t => /^\d{10}[0-9a-z]{13}$/i.test(t);
+app.get('/verificar', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (process.env.VERIFICAR_SECRET && req.get('X-PromoVox-Secret') !== process.env.VERIFICAR_SECRET) return res.status(403).json({ ok: false, erro: 'forbidden' });
+  const txid = String(req.query.txid || '').trim();
+  if (!/^[A-Za-z0-9_-]{8,60}$/.test(txid)) return res.status(400).json({ ok: false, erro: 'txid inválido' });
+  try {
+    if (ehPicPay(txid)) {
+      const pp = app.locals.picpay;
+      if (!pp || !pp.temCredenciais()) return res.status(503).json({ ok: false, erro: 'sem credenciais PicPay' });
+      const pago = await pp.pagoNaApi([txid]);
+      return res.json({ ok: true, pago: !!pago, valor: pago ? (Number(pago.amount || 0) / 100).toFixed(2) : '', provedor: 'picpay' });
+    }
+    if (FALTANDO.length) return res.status(503).json({ ok: false, erro: 'sem credenciais Efí' });
+    const efipay = new EfiPay(options);
+    const cob = await efipay.pixDetailCharge({ txid });
+    const pago = String(cob.status || '').toUpperCase() === 'CONCLUIDA';
+    const valor = (cob.pix && cob.pix[0] && cob.pix[0].valor) || (cob.valor && cob.valor.original) || '';
+    console.log('verificar efi', txid, cob.status);
+    return res.json({ ok: true, pago, valor: pago ? valor : '', provedor: 'efi' });
+  } catch (e) {
+    const msg = String((e && (e.message || e.mensagem || e.error_description)) || JSON.stringify(e)).slice(0, 200);
+    // Efí responde "cobrança não encontrada" quando o txid não existe: isso é NÃO pago (não é erro de conexão)
+    if (/n[aã]o encontrad|not.?found|404/i.test(msg + JSON.stringify(e || {}))) return res.json({ ok: true, pago: false, provedor: ehPicPay(txid) ? 'picpay' : 'efi' });
+    console.error('verificar erro', txid, msg);
+    res.status(502).json({ ok: false, erro: msg });
+  }
+});
+
 app.get('/health', (req, res) => res.json({ status: FALTANDO.length ? 'faltando-configuracao' : 'ok', faltando: FALTANDO,
   provedor: (app.locals.picpay && app.locals.picpay.ativo()) ? 'picpay' : 'efi',
   picpay_credenciais: !!(app.locals.picpay && app.locals.picpay.temCredenciais()) }));

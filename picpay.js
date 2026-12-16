@@ -96,6 +96,7 @@ async function pagoNaApi(ids) {
   const tk = await token();
   for (const id of ids.filter(Boolean)) {
     const r = await fetch(BASE + '/v1/paymentlink/' + encodeURIComponent(id) + '/transactions', { headers: { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/json', 'User-Agent': UA } });
+    if (r.status >= 500 || r.status === 429 || r.status === 403) throw new Error('PicPay transactions HTTP ' + r.status); // fora do ar/bloqueio: não dá para afirmar "não pago"
     if (!r.ok) continue;
     const j = await r.json().catch(() => ({}));
     const pagas = (j.transactions || []).filter(t => String(t.status).toUpperCase() === 'PAYED');
@@ -142,7 +143,32 @@ setInterval(verificarPendentes, Number(process.env.PICPAY_INTERVALO_MS || 15000)
 
 module.exports = function picpay(app) {
   // usado pelo /criar-pix do index.js
-  app.locals.picpay = { ativo, temCredenciais, criarPix };
+  app.locals.picpay = { ativo, temCredenciais, criarPix, pagoNaApi };
+
+  // ---------------------------------------------------------------------------------------------
+  // CONFERIR (rede de segurança): o Worker pergunta, a cada poucos minutos, pelos pedidos ainda
+  // "aguardando_pagamento". Se o Pix foi pago e o aviso se perdeu (reinício do servidor, n8n fora
+  // do ar, verificação que falhou), avisa o n8n de novo. Não depende da lista na memória.
+  //   GET /picpay/conferir?txid=XXX            -> { ok, pago, repassado }
+  //   GET /picpay/conferir?txid=XXX&reenviar=1 -> reenvia mesmo se já avisou antes (no máx. 1x a cada 5 min)
+  const ultimoReenvio = new Map();
+  app.get('/picpay/conferir', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const txid = String(req.query.txid || '').trim();
+    if (!/^[A-Za-z0-9_-]{8,60}$/.test(txid)) return res.status(400).json({ ok: false, erro: 'txid inválido' });
+    if (!temCredenciais()) return res.status(503).json({ ok: false, erro: 'sem credenciais PicPay' });
+    try {
+      const pago = await pagoNaApi([txid]);
+      if (!pago) return res.json({ ok: true, pago: false });
+      let repassado = false;
+      if (req.query.reenviar === '1') {
+        const ult = ultimoReenvio.get(txid) || 0;
+        if (Date.now() - ult > 5 * 60e3) { ultimoReenvio.set(txid, Date.now()); jaRepassados.delete(txid); repassado = await repassar(txid, pago.amount, pago.transactionId); }
+        if (ultimoReenvio.size > 2000) ultimoReenvio.clear();
+      } else if (!jaRepassados.has(txid)) repassado = await repassar(txid, pago.amount, pago.transactionId);
+      res.json({ ok: true, pago: true, valor: (Number(pago.amount || 0) / 100).toFixed(2), repassado });
+    } catch (e) { res.status(502).json({ ok: false, erro: String(e.message).slice(0, 200) }); }
+  });
 
   // teste das credenciais: só tenta pegar o token e diz se funcionou (nunca mostra chave nenhuma)
   app.get('/picpay/teste', async (req, res) => {
