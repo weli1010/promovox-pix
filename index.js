@@ -106,7 +106,7 @@ app.get('/verificar', async (req, res) => {
     if (ehPicPay(txid)) {
       const pp = app.locals.picpay;
       if (!pp || !pp.temCredenciais()) return res.status(503).json({ ok: false, erro: 'sem credenciais PicPay' });
-      const pago = await pp.pagoNaApi([txid]);
+      const pago = await pp.pagoNaApi([txid], { urgente: true });   // n8n conferindo antes de entregar: não espera o teto
       return res.json({ ok: true, pago: !!pago, valor: pago ? (Number(pago.amount || 0) / 100).toFixed(2) : '', provedor: 'picpay' });
     }
     if (FALTANDO.length) return res.status(503).json({ ok: false, erro: 'sem credenciais Efí' });

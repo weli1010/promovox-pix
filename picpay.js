@@ -95,8 +95,20 @@ async function criarPix(valor) {
 // Proteção contra HTTP 429 (PicPay limitando pedidos): pausa geral curta e lembra qual identificador funciona.
 let pausaAte = 0;
 const idBom = new Map(); // txid -> id que respondeu 200
-async function pagoNaApi(ids) {
-  if (Date.now() < pausaAte) throw new Error('PicPay transactions HTTP 429 (pausa)');
+// Teto de consultas: no máximo PICPAY_MAX_CONSULTAS (padrão 10) a cada 15 s, somando o rodízio e os pedidos avulsos
+// ("já paguei", rede de segurança do Worker, n8n /verificar). Assim nunca passa do limite do PicPay, mesmo em pico.
+const JANELA_MS = 15000;
+let janelaIni = 0, usadas = 0;
+function temVaga() {
+  const max = Number(process.env.PICPAY_MAX_CONSULTAS || 10);
+  if (Date.now() - janelaIni >= JANELA_MS) { janelaIni = Date.now(); usadas = 0; }
+  if (usadas >= max) return false;
+  usadas++; return true;
+}
+async function pagoNaApi(ids, opc = {}) {
+  // urgente = o n8n conferindo um pagamento que acabou de chegar: passa na frente do teto e da pausa
+  if (!opc.urgente && Date.now() < pausaAte) throw new Error('PicPay transactions HTTP 429 (pausa)');
+  if (!opc.urgente && !temVaga()) throw new Error('PicPay ocupado (teto de consultas), tenta de novo em instantes');
   const tk = await token();
   const lista = ids.filter(Boolean);
   const conhecido = idBom.get(lista[0]);
@@ -139,14 +151,17 @@ async function verificarPendentes() {
   if (verificando || !ativo() || !temCredenciais() || !pendentes.size) return;
   verificando = true;
   try {
-    for (const [txid, p] of [...pendentes]) {
+    // rodízio: primeiro quem está há mais tempo sem conferir; quem tocou em "já paguei" (prioridade) vai na frente
+    const fila = [...pendentes].sort((a, b) => ((b[1].prioridade || 0) - (a[1].prioridade || 0)) || ((a[1].ultima || 0) - (b[1].ultima || 0)));
+    for (const [txid, p] of fila) {
       const idade = Date.now() - p.criado;
       if (idade > VALIDADE_MS) { pendentes.delete(txid); continue; }
       // cobrança nova: a cada 15 s; depois de 15 min: a cada 2 min; depois de 2 h: a cada 10 min (menos pedidos ao PicPay)
       const passo = idade < 15 * 60e3 ? 0 : idade < 2 * 3600e3 ? 2 * 60e3 : 10 * 60e3;
       if (passo && Date.now() - (p.ultima || 0) < passo) continue;
-      p.ultima = Date.now();
       if (Date.now() < pausaAte) break;
+      if (usadas >= Number(process.env.PICPAY_MAX_CONSULTAS || 10) && Date.now() - janelaIni < JANELA_MS) break;   // teto da janela: o resto fica para a próxima volta
+      p.ultima = Date.now(); p.prioridade = 0;
       try {
         const pago = await pagoNaApi(p.ids);
         if (pago) await repassar(txid, pago.amount, pago.transactionId);
@@ -172,6 +187,7 @@ module.exports = function picpay(app) {
     const txid = String(req.query.txid || '').trim();
     if (!/^[A-Za-z0-9_-]{8,60}$/.test(txid)) return res.status(400).json({ ok: false, erro: 'txid inválido' });
     if (!temCredenciais()) return res.status(503).json({ ok: false, erro: 'sem credenciais PicPay' });
+    if (pendentes.has(txid)) pendentes.get(txid).prioridade = Date.now();   // "já paguei"/rede de segurança: vai na frente do rodízio
     try {
       const pago = await pagoNaApi([txid]);
       if (!pago) return res.json({ ok: true, pago: false });
