@@ -92,15 +92,24 @@ async function criarPix(valor) {
 }
 
 // confere na API se a cobrança tem transação paga (tenta os identificadores que o aviso trouxer)
+// Proteção contra HTTP 429 (PicPay limitando pedidos): pausa geral curta e lembra qual identificador funciona.
+let pausaAte = 0;
+const idBom = new Map(); // txid -> id que respondeu 200
 async function pagoNaApi(ids) {
+  if (Date.now() < pausaAte) throw new Error('PicPay transactions HTTP 429 (pausa)');
   const tk = await token();
-  for (const id of ids.filter(Boolean)) {
+  const lista = ids.filter(Boolean);
+  const conhecido = idBom.get(lista[0]);
+  for (const id of conhecido ? [conhecido] : lista) {
     const r = await fetch(BASE + '/v1/paymentlink/' + encodeURIComponent(id) + '/transactions', { headers: { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/json', 'User-Agent': UA } });
-    if (r.status >= 500 || r.status === 429 || r.status === 403) throw new Error('PicPay transactions HTTP ' + r.status); // fora do ar/bloqueio: não dá para afirmar "não pago"
+    if (r.status === 429) { pausaAte = Date.now() + Number(process.env.PICPAY_PAUSA_429_MS || 60000); throw new Error('PicPay transactions HTTP 429'); }
+    if (r.status >= 500 || r.status === 403) throw new Error('PicPay transactions HTTP ' + r.status); // fora do ar/bloqueio: não dá para afirmar "não pago"
     if (!r.ok) continue;
+    if (lista[0]) { idBom.set(lista[0], id); if (idBom.size > 3000) idBom.clear(); }
     const j = await r.json().catch(() => ({}));
     const pagas = (j.transactions || []).filter(t => String(t.status).toUpperCase() === 'PAYED');
     if (pagas.length) return pagas[0];
+    return null;
   }
   return null;
 }
@@ -131,7 +140,13 @@ async function verificarPendentes() {
   verificando = true;
   try {
     for (const [txid, p] of [...pendentes]) {
-      if (Date.now() - p.criado > VALIDADE_MS) { pendentes.delete(txid); continue; }
+      const idade = Date.now() - p.criado;
+      if (idade > VALIDADE_MS) { pendentes.delete(txid); continue; }
+      // cobrança nova: a cada 15 s; depois de 15 min: a cada 2 min; depois de 2 h: a cada 10 min (menos pedidos ao PicPay)
+      const passo = idade < 15 * 60e3 ? 0 : idade < 2 * 3600e3 ? 2 * 60e3 : 10 * 60e3;
+      if (passo && Date.now() - (p.ultima || 0) < passo) continue;
+      p.ultima = Date.now();
+      if (Date.now() < pausaAte) break;
       try {
         const pago = await pagoNaApi(p.ids);
         if (pago) await repassar(txid, pago.amount, pago.transactionId);
